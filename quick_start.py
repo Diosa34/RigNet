@@ -31,7 +31,22 @@ from geometric_proc.compute_volumetric_geodesic import pts2line, calc_pts2bone_v
 
 from gen_dataset import get_tpl_edges, get_geo_edges
 from mst_generate import sample_on_bone, getInitId
-from run_skinning import post_filter
+
+
+def post_filter(skin_weights, topology_edge, num_ring=1):
+    """Smooth skinning weights over mesh neighbors without importing trainer code."""
+    result = np.zeros_like(skin_weights)
+    for vertex in range(len(skin_weights)):
+        neighbors = {vertex}
+        frontier = {vertex}
+        for _ in range(num_ring):
+            ids = np.flatnonzero(np.isin(topology_edge, list(frontier)))
+            frontier = set(topology_edge[:, ids].ravel()) - neighbors
+            neighbors.update(frontier)
+        neighbors.discard(vertex)
+        result[vertex] = (skin_weights[list(neighbors)].mean(axis=0)
+                          if neighbors else skin_weights[vertex])
+    return result
 
 from models.GCN import JOINTNET_MASKNET_MEANSHIFT as JOINTNET
 from models.ROOT_GCN import ROOTNET
