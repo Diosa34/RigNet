@@ -40,7 +40,9 @@ def post_filter(skin_weights, topology_edge, num_ring=1):
         neighbors = {vertex}
         frontier = {vertex}
         for _ in range(num_ring):
-            ids = np.flatnonzero(np.isin(topology_edge, list(frontier)))
+            # topology_edge has shape (2, num_edges); select edge columns
+            # incident to the current frontier, not flattened array indices.
+            ids = np.flatnonzero(np.isin(topology_edge, list(frontier)).any(axis=0))
             frontier = set(topology_edge[:, ids].ravel()) - neighbors
             neighbors.update(frontier)
         neighbors.discard(vertex)
