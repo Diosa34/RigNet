@@ -7,6 +7,7 @@
 # ---------------------------------------------------------------------------------------------------------
 
 import os
+import argparse
 from sys import platform
 import trimesh
 import numpy as np
@@ -66,7 +67,7 @@ def create_single_data(mesh_filaname):
 
     mesh_v, translation_normalize, scale_normalize = normalize_obj(mesh_v)
     mesh_normalized = o3d.geometry.TriangleMesh(vertices=o3d.utility.Vector3dVector(mesh_v), triangles=o3d.utility.Vector3iVector(mesh_f))
-    o3d.io.write_triangle_mesh(mesh_filename.replace("_remesh.obj", "_normalized.obj"), mesh_normalized)
+    o3d.io.write_triangle_mesh(mesh_filaname.replace("_remesh.obj", "_normalized.obj"), mesh_normalized)
 
     # vertices
     v = np.concatenate((mesh_v, mesh_vn), axis=1)
@@ -373,7 +374,13 @@ def tranfer_to_ori_mesh(filename_ori, filename_remesh, pred_rig):
 
 
 if __name__ == '__main__':
-    input_folder = "quick_start/"
+    parser = argparse.ArgumentParser(description="Run RigNet on one OBJ model.")
+    parser.add_argument("--input-folder", default="quick_start/", help="folder containing <model-id>_ori.obj")
+    parser.add_argument("--model-id", default="17872", help="file prefix for the input OBJ")
+    parser.add_argument("--bandwidth", type=float, help="MeanShift bandwidth (default: 0.045 for 17872, 0.0429 otherwise)")
+    parser.add_argument("--threshold", type=float, help="joint density threshold (default: 7.5e-6 for 17872, 1e-5 otherwise)")
+    args = parser.parse_args()
+    input_folder = args.input_folder
 
     # downsample_skinning is used to speed up the calculation of volumetric geodesic distance
     # and to save cpu memory in skinning calculation.
@@ -417,7 +424,9 @@ if __name__ == '__main__':
     # We also use these two default parameters for processing all test models in batch.
 
     #model_id, bandwidth, threshold = "smith", None, 1e-5
-    model_id, bandwidth, threshold = "17872", 0.045, 0.75e-5
+    model_id = args.model_id
+    bandwidth = args.bandwidth if args.bandwidth is not None else (0.045 if model_id == "17872" else 0.0429)
+    threshold = args.threshold if args.threshold is not None else (0.75e-5 if model_id == "17872" else 1e-5)
     #model_id, bandwidth, threshold = "8210", 0.05, 1e-5
     #model_id, bandwidth, threshold = "8330", 0.05, 0.8e-5
     #model_id, bandwidth, threshold = "9477", 0.043, 2.5e-5

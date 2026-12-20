@@ -25,14 +25,16 @@ The prototype is intentionally modular:
 - differentiable FK + LBS
 - geometry / deformation / smoothness / sparsity losses
 
-For a real RigNet experiment, replace SyntheticRigDataset with an adapter that
-loads RigNet outputs plus animation sequences.
+PreparedRigDataset loads one RigNet rig and its animation sequence from NPZ.
 """
 import math
 import argparse
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -360,7 +362,9 @@ class MotionConditionedKinematicTransformer(nn.Module):
         refined_joints = joint_candidates + delta
 
         keep = torch.sigmoid(self.edge_keep(q).squeeze(-1))
-        keep[:,0] = 1.0
+        root_mask = torch.ones_like(keep)
+        root_mask[:, 0] = 0.0
+        keep = keep * root_mask + (1.0 - root_mask)
 
         skin_logits = torch.einsum(
             "bvd,bjd->bvj",
@@ -400,6 +404,8 @@ class LossWeights:
     joint: float = 1.0
     skin: float = 1.0
     bone_len: float = 0.5
+    candidate: float = 0.2
+    skin_prior: float = 0.2
     motion_smooth: float = 0.2
     skin_smooth: float = 0.1
     edge_sparse: float = 0.03
@@ -461,16 +467,31 @@ def short_bone_penalty(joints, parents, min_len=0.08):
     return torch.stack(vals).mean() if vals else joints.new_tensor(0.)
 
 
-def compute_losses(batch, out, parents, lw: LossWeights):
+def compute_losses(batch, out, parents, lw: LossWeights, supervision="supervised"):
     R = rotation_6d_to_matrix(out["rot6d"])
     gR, gp = forward_kinematics(out["joints"], parents, R, out["edge_keep"])
     pred_seq = lbs(batch["rest"], out["joints"], gR, gp, out["weights"])
 
     parts = {}
     parts["deform"] = deformation_loss(pred_seq, batch["seq"])
-    parts["joint"] = joint_loss(out["joints"], batch["joints"])
-    parts["skin"] = skin_loss(out["weights"], batch["weights"])
-    parts["bone_len"] = bone_length_loss(out["joints"], batch["joints"], parents)
+    zero = out["joints"].new_zeros(())
+    parts["joint"] = zero
+    parts["skin"] = zero
+    parts["bone_len"] = zero
+    parts["candidate"] = zero
+    parts["skin_prior"] = zero
+    if supervision == "supervised":
+        if "joints" not in batch or "weights" not in batch:
+            raise ValueError("supervised loss requires joints and weights in the data")
+        parts["joint"] = joint_loss(out["joints"], batch["joints"])
+        parts["skin"] = skin_loss(out["weights"], batch["weights"])
+        parts["bone_len"] = bone_length_loss(out["joints"], batch["joints"], parents)
+    elif supervision == "selfsup":
+        parts["candidate"] = joint_loss(out["joints"], batch["candidates"])
+        if "rignet_weights" in batch:
+            parts["skin_prior"] = skin_loss(out["weights"], batch["rignet_weights"])
+    else:
+        raise ValueError(f"unknown supervision mode: {supervision}")
     parts["motion_smooth"] = motion_smoothness(out["rot6d"])
     parts["skin_smooth"] = skinning_smoothness(out["weights"], batch["rest"])
     parts["edge_sparse"] = out["edge_keep"][:,1:].mean()
@@ -481,6 +502,8 @@ def compute_losses(batch, out, parents, lw: LossWeights):
         lw.joint*parts["joint"] +
         lw.skin*parts["skin"] +
         lw.bone_len*parts["bone_len"] +
+        lw.candidate*parts["candidate"] +
+        lw.skin_prior*parts["skin_prior"] +
         lw.motion_smooth*parts["motion_smooth"] +
         lw.skin_smooth*parts["skin_smooth"] +
         lw.edge_sparse*parts["edge_sparse"] +
@@ -491,21 +514,13 @@ def compute_losses(batch, out, parents, lw: LossWeights):
 
 @torch.no_grad()
 def metrics(batch, out, pred_seq):
-    mpjpe = (out["joints"]-batch["joints"]).norm(dim=-1).mean()
     deform = (pred_seq-batch["seq"]).norm(dim=-1).mean()
-    skin_l1 = (out["weights"]-batch["weights"]).abs().mean()
-    # proxy outlier rate: very short predicted non-root bones
-    parents = batch["parents"]
-    short = []
-    for j in range(1, out["joints"].shape[1]):
-        p = int(parents[j])
-        if p >= 0:
-            short.append(((out["joints"][:,j]-out["joints"][:,p]).norm(dim=-1) < 0.08).float())
-    outlier = torch.stack(short,dim=1).mean() if short else mpjpe.new_tensor(0.)
     keep_mean = out["edge_keep"][:,1:].mean()
-    return dict(mpjpe=float(mpjpe), deform=float(deform),
-                skin_l1=float(skin_l1), short_bone_rate=float(outlier),
-                keep_mean=float(keep_mean))
+    result = dict(deform=float(deform), keep_mean=float(keep_mean))
+    if "joints" in batch and "weights" in batch:
+        result["mpjpe"] = float((out["joints"]-batch["joints"]).norm(dim=-1).mean())
+        result["skin_l1"] = float((out["weights"]-batch["weights"]).abs().mean())
+    return result
 
 
 # ---------------------------------------------------------------------
@@ -549,13 +564,9 @@ class SyntheticRigDataset(Dataset):
         for t in range(T):
             mats = []
             for j in range(J):
-                angle = 0.0 if j==0 else (0.16 + 0.02*j) * torch.sin(ts[t] + 0.3*j)
-                c,s = torch.cos(angle),torch.sin(angle)
-                mats.append(torch.stack([
-                    torch.stack([c,-s,torch.tensor(0.)]),
-                    torch.stack([s,c,torch.tensor(0.)]),
-                    torch.tensor([0.,0.,1.])
-                ]))
+                angle = 0.0 if j == 0 else (0.16 + 0.02*j) * math.sin(float(ts[t]) + 0.3*j)
+                c, s = math.cos(angle), math.sin(angle)
+                mats.append(torch.tensor([[c, -s, 0.], [s, c, 0.], [0., 0., 1.]]))
             local_R.append(torch.stack(mats))
         local_R = torch.stack(local_R)[None]  # 1,T,J,3,3
         gR,gp = forward_kinematics(joints[None],parents,local_R)
@@ -578,11 +589,44 @@ class SyntheticRigDataset(Dataset):
 
 
 def collate(batch):
-    out = {}
-    for k in ["rest","seq","joints","weights","candidates"]:
-        out[k] = torch.stack([b[k] for b in batch])
-    out["parents"] = batch[0]["parents"]
-    return out
+    return {key: (batch[0][key] if key == "parents" else torch.stack([item[key] for item in batch]))
+            for key in batch[0]}
+
+
+class PreparedRigDataset(Dataset):
+    """Load one prepared .npz sample; use one rig topology per run."""
+    def __init__(self, path, max_vertices=512, max_frames=16):
+        with np.load(path) as data:
+            self.data = {key: data[key].copy() for key in data.files}
+        required = {"rest", "seq", "candidates", "parents"}
+        if not required.issubset(self.data):
+            raise ValueError(f"prepared data is missing: {sorted(required - self.data.keys())}")
+        if max_frames > 0:
+            self.data["seq"] = self.data["seq"][:max_frames]
+        if len(self.data["seq"]) < 2:
+            raise ValueError("at least two motion frames are required")
+        if max_vertices > 0 and len(self.data["rest"]) > max_vertices:
+            ids = np.linspace(0, len(self.data["rest"]) - 1, max_vertices).astype(int)
+            self.data["rest"] = self.data["rest"][ids]
+            self.data["seq"] = self.data["seq"][:, ids]
+            for key in ("rignet_weights", "weights"):
+                if key in self.data:
+                    self.data[key] = self.data[key][ids]
+        if self.data["seq"].shape[1:] != self.data["rest"].shape:
+            raise ValueError("seq must have shape [T,V,3] matching rest [V,3]")
+        if self.data["candidates"].shape != (len(self.data["parents"]), 3):
+            raise ValueError("candidates must have shape [J,3] matching parents")
+        self.parents = torch.as_tensor(self.data["parents"], dtype=torch.long)
+
+    def __len__(self):
+        return 1
+
+    def __getitem__(self, _):
+        item = {key: torch.as_tensor(value, dtype=torch.float32)
+                for key, value in self.data.items()
+                if key in {"rest", "seq", "candidates", "joints", "weights", "rignet_weights"}}
+        item["parents"] = self.parents
+        return item
 
 
 # ---------------------------------------------------------------------
@@ -591,12 +635,21 @@ def collate(batch):
 
 def train_one(args, mode="full"):
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
-    ds = SyntheticRigDataset(n=args.samples, V=args.vertices, J=args.joints, T=args.frames)
+    if args.data:
+        ds = PreparedRigDataset(args.data, args.max_vertices, args.max_frames)
+        if args.loss == "supervised" and not {"joints", "weights"}.issubset(ds.data):
+            raise ValueError("supervised loss needs joints and weights; prepare the NPZ with --gt-rig")
+        num_joints = len(ds.parents)
+        parent_ids = ds.parents.tolist()
+    else:
+        ds = SyntheticRigDataset(n=args.samples, V=args.vertices, J=args.joints, T=args.frames)
+        parent_ids = ds[0]["parents"].tolist()
+        num_joints = args.joints
     dl = DataLoader(ds,batch_size=args.batch,shuffle=True,collate_fn=collate)
-    parents = ds[0]["parents"].to(device)
+    parents = (ds.parents if args.data else ds[0]["parents"]).to(device)
 
     model = MotionConditionedKinematicTransformer(
-        args.joints, parents.tolist(), d=args.dim,
+        num_joints, parent_ids, d=args.dim,
         layers=args.layers, heads=args.heads, k_hop=args.khop
     ).to(device)
 
@@ -619,7 +672,7 @@ def train_one(args, mode="full"):
         for batch in dl:
             batch = {k:(v.to(device) if torch.is_tensor(v) else v) for k,v in batch.items()}
             out = model(batch["rest"],batch["seq"],batch["candidates"])
-            loss,parts,pred_seq = compute_losses(batch,out,parents,lw)
+            loss,parts,pred_seq = compute_losses(batch,out,parents,lw,args.loss)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(),1.0)
@@ -627,17 +680,21 @@ def train_one(args, mode="full"):
             for k,v in parts.items():
                 agg[k] = agg.get(k,0.0)+float(v.detach())
         if epoch == 0 or (epoch+1) % max(1,args.epochs//5) == 0:
-            print(f"[{mode}] epoch {epoch+1:03d} loss={float(loss):.5f} "
-                  f"deform={agg['deform']/len(dl):.5f} joint={agg['joint']/len(dl):.5f}")
+            print(f"[{mode}/{args.loss}] epoch {epoch+1:03d} loss={float(loss):.5f} "
+                  f"deform={agg['deform']/len(dl):.5f}")
 
-    # Eval same synthetic distribution (sanity check)
+    # Report reconstruction on the loaded sample or synthetic batch.
     model.eval()
     batch = next(iter(dl))
     batch = {k:(v.to(device) if torch.is_tensor(v) else v) for k,v in batch.items()}
     out = model(batch["rest"],batch["seq"],batch["candidates"])
-    _,_,pred_seq = compute_losses(batch,out,parents,lw)
+    _,_,pred_seq = compute_losses(batch,out,parents,lw,args.loss)
     m = metrics(batch,out,pred_seq)
     print(mode, json.dumps(m, indent=2))
+    if args.save:
+        torch.save({"state_dict": model.state_dict(), "parents": parents.cpu(),
+                    "metrics": m, "loss": args.loss}, args.save)
+        print(f"saved checkpoint: {args.save}")
     return model,m
 
 
@@ -655,6 +712,11 @@ def main():
     p.add_argument("--heads",type=int,default=6)
     p.add_argument("--khop",type=int,default=2)
     p.add_argument("--lr",type=float,default=2e-4)
+    p.add_argument("--data",type=str,help="prepared single-rig .npz; omit for synthetic sanity data")
+    p.add_argument("--loss",choices=["supervised","selfsup"],default="supervised")
+    p.add_argument("--max-vertices",type=int,default=512)
+    p.add_argument("--max-frames",type=int,default=16)
+    p.add_argument("--save",type=str,help="optional output checkpoint path")
     p.add_argument("--mode",choices=["full","no_graph","local_1hop","no_deform","no_sparse","all"],default="full")
     args=p.parse_args()
 
