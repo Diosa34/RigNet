@@ -98,23 +98,15 @@ def forward_kinematics(
 ):
     """
     Differentiable FK. Root stays at rest location; children rotate around parents.
-    edge_keep softly attenuates local rotations: R <- projection-like linear blend
-    I + g(R-I), then re-orthogonalized approximately via 6D-free SVD.
-    This is for research prototyping; for production use SO(3) interpolation.
+    edge_keep softly attenuates local rotations with a differentiable matrix
+    blend. The blend can include mild scale/shear; avoiding SVD keeps gradients
+    stable when rotations have repeated singular values.
     """
     B, T, J = local_R.shape[:3]
     I = torch.eye(3, device=joints.device, dtype=joints.dtype).view(1,1,1,3,3)
     if edge_keep is not None:
         g = edge_keep[:, None, :, None, None]
-        M = I + g * (local_R - I)
-        # SVD polar projection to SO(3)
-        U, _, Vh = torch.linalg.svd(M)
-        local_R = U @ Vh
-        det = torch.det(local_R)
-        if (det < 0).any():
-            U2 = U.clone()
-            U2[..., :, -1] *= torch.where(det < 0, -1.0, 1.0)[..., None]
-            local_R = U2 @ Vh
+        local_R = I + g * (local_R - I)
 
     rotations, positions = [], []
     for j in range(J):
