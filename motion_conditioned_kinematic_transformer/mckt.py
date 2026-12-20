@@ -103,8 +103,7 @@ def forward_kinematics(
     This is for research prototyping; for production use SO(3) interpolation.
     """
     B, T, J = local_R.shape[:3]
-    device = joints.device
-    I = torch.eye(3, device=device).view(1,1,1,3,3)
+    I = torch.eye(3, device=joints.device, dtype=joints.dtype).view(1,1,1,3,3)
     if edge_keep is not None:
         g = edge_keep[:, None, :, None, None]
         M = I + g * (local_R - I)
@@ -117,20 +116,20 @@ def forward_kinematics(
             U2[..., :, -1] *= torch.where(det < 0, -1.0, 1.0)[..., None]
             local_R = U2 @ Vh
 
-    global_R = torch.zeros_like(local_R)
-    global_p = torch.zeros(B, T, J, 3, device=device, dtype=joints.dtype)
-
+    rotations, positions = [], []
     for j in range(J):
         p = int(parents[j])
         if p < 0:
-            global_R[:, :, j] = local_R[:, :, j]
-            global_p[:, :, j] = joints[:, None, j]
+            rotations.append(local_R[:, :, j])
+            positions.append(joints[:, None, j].expand(-1, T, -1))
         else:
-            global_R[:, :, j] = global_R[:, :, p] @ local_R[:, :, j]
+            parent_R = rotations[p]
+            parent_p = positions[p]
             rest_offset = joints[:, j] - joints[:, p]  # [B,3]
-            rotated = torch.einsum("btij,bj->bti", global_R[:, :, p], rest_offset)
-            global_p[:, :, j] = global_p[:, :, p] + rotated
-    return global_R, global_p
+            rotations.append(parent_R @ local_R[:, :, j])
+            rotated = torch.einsum("btij,bj->bti", parent_R, rest_offset)
+            positions.append(parent_p + rotated)
+    return torch.stack(rotations, dim=2), torch.stack(positions, dim=2)
 
 
 def lbs(
